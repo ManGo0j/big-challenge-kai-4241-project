@@ -18,11 +18,6 @@ from services.search_service import delete_document_vectors
 from services.ai_service import generate_welcome_with_ai
 from services.ai_service import improve_prompt_with_ai
 
-from datetime import datetime, timedelta
-from sqlalchemy import select, update, func
-from database.models import User
-from keyboards.master_kb import get_main_menu, get_tariffs_keyboard
-
 master_router = Router()
 
 # --- Вспомогательная функция для безопасности Markdown ---
@@ -36,22 +31,15 @@ def escape_md(text: str) -> str:
 
 @master_router.message(CommandStart())
 async def cmd_start(message: types.Message, session: AsyncSession):
-    # Логика регистрации пользователя
     res = await session.execute(select(User).where(User.telegram_id == message.from_user.id))
     user = res.scalar_one_or_none()
-    
     if not user:
-        user = User(
-            telegram_id=message.from_user.id, 
-            username=message.from_user.username,
-            subscription_type="Free" # Явно задаем базовый тариф при регистрации
-        )
+        user = User(telegram_id=message.from_user.id, username=message.from_user.username)
         session.add(user)
         await session.commit()
     
     await message.answer(
-        f"Привет, {message.from_user.first_name}! Это конструктор AI-агентов.\n\n"
-        "Здесь ты можешь создать своего бота с кастомными промптами и базой знаний.",
+        f"Привет, {message.from_user.first_name}! Это конструктор AI-агентов.", 
         reply_markup=get_main_menu()
     )
 
@@ -108,58 +96,9 @@ async def show_profile(callback: types.CallbackQuery, session: AsyncSession):
 # --- СОЗДАНИЕ АГЕНТА ---
 
 @master_router.callback_query(F.data == "add_agent")
-async def start_add_agent(callback: types.CallbackQuery, state: FSMContext, session: AsyncSession):
-    # 1. Получаем данные пользователя и его текущий тариф
-    res = await session.execute(select(User).where(User.telegram_id == callback.from_user.id))
-    user = res.scalar_one_or_none()
-    
-    if not user:
-        await callback.answer("Ошибка: пользователь не найден в базе.", show_alert=True)
-        return
-
-    # 2. Считаем, сколько агентов уже создал этот пользователь
-    count_res = await session.execute(
-        select(func.count(Agent.id)).where(Agent.owner_id == user.id)
-    )
-    agents_count = count_res.scalar() or 0
-
-    # 3. Определяем лимиты согласно ТЗ
-    # Базовый (Free) — 1, Продвинутый — 5, Pro — 20
-    limits = {
-        "Free": 1,
-        "Advanced": 5,
-        "Pro": 20
-    }
-    
-    current_limit = limits.get(user.subscription_type, 1)
-
-    # 4. Проверяем превышение лимита
-    if agents_count >= current_limit:
-        kb = types.InlineKeyboardMarkup(inline_keyboard=[
-            [types.InlineKeyboardButton(text="💎 Повысить тариф", callback_data="tariffs_menu")],
-            [types.InlineKeyboardButton(text="⬅️ В меню", callback_data="back_to_start")]
-        ])
-        
-        await callback.message.edit_text(
-            f"🚫 *Лимит достигнут*\n\n"
-            f"На вашем тарифе (*{user.subscription_type}*) можно создать не более {current_limit} агентов.\n"
-            f"У вас уже создано: {agents_count}.\n\n"
-            f"Чтобы создавать больше ботов, пожалуйста, обновите тарифную подписку.",
-            reply_markup=kb,
-            parse_mode="Markdown"
-        )
-        await callback.answer()
-        return
-
-    # 5. Если лимит не превышен, запускаем стандартный процесс создания
+async def start_add_agent(callback: types.CallbackQuery, state: FSMContext):
+    await callback.message.answer("Отправь API токен нового бота из @BotFather:")
     await state.set_state(CreateAgentSG.waiting_token)
-    await callback.message.answer(
-        "🤖 *Создание нового агента*\n\n"
-        "Для начала работы мне нужен API токен вашего бота.\n"
-        "Получить его можно у @BotFather.",
-        parse_mode="Markdown"
-    )
-    await callback.answer()
 
 @master_router.message(CreateAgentSG.waiting_token)
 async def process_token(message: types.Message, state: FSMContext, session: AsyncSession):
@@ -226,58 +165,20 @@ async def handle_docs(message: types.Message, state: FSMContext, session: AsyncS
     file_id = message.document.file_id
     file_name = message.document.file_name
     
-    # 1. Сначала скачиваем файл во временную папку для анализа
-    os.makedirs("temp_uploads", exist_ok=True)
-    file_path = f"temp_uploads/{file_id}_{file_name}"
-    await bot.download(message.document, destination=file_path)
-
-    # 2. Предварительная проверка лимитов (Этап 4)
-    from services.indexer import extract_text, text_splitter, get_current_chunks_count, CHUNK_LIMITS
-    
-    # Получаем тариф пользователя
-    result = await session.execute(select(User).join(Agent).where(Agent.id == agent_id))
-    user = result.scalar_one_or_none()
-    limit = CHUNK_LIMITS.get(user.subscription_type, 100)
-
-    # Извлекаем текст и считаем чанки
-    text = await extract_text(file_path)
-    chunks = text_splitter.split_text(text)
-    new_chunks_count = len(chunks)
-    
-    current_count = await get_current_chunks_count(agent_id)
-
-    if current_count + new_chunks_count > limit:
-        if os.path.exists(file_path):
-            os.remove(file_path)
-        
-        await message.answer(
-            f"🚫 *Лимит превышен!*\n\n"
-            f"Ваш тариф: *{user.subscription_type}* (лимит {limit} чанков).\n"
-            f"Уже использовано: {current_count}.\n"
-            f"Этот файл добавит еще {new_chunks_count} чанков.\n\n"
-            f"Пожалуйста, удалите старые файлы или повысьте тариф в меню.",
-            reply_markup=get_tariffs_keyboard(),
-            parse_mode="Markdown"
-        )
-        return
-
-    # 3. Если лимит не превышен — создаем запись в БД и запускаем обработку
-    new_doc = AgentDocument(
-        agent_id=agent_id, 
-        file_name=file_name, 
-        file_id=file_id, 
-        status="processing"
-    )
+    new_doc = AgentDocument(agent_id=agent_id, file_name=file_name, file_id=file_id, status="processing")
     session.add(new_doc)
     await session.commit()
     
-    # Запускаем фоновую индексацию (теперь она точно пройдет по лимитам)
+    os.makedirs("temp_uploads", exist_ok=True)
+    file_path = f"temp_uploads/{file_id}_{file_name}"
+    await bot.download(message.document, destination=file_path)
     asyncio.create_task(process_document(file_path, agent_id, new_doc.id))
-    
-    await message.answer(
-        f"✅ Файл '_{escape_md(file_name)}_' принят и обрабатывается ({new_chunks_count} чанков).",
-        parse_mode="Markdown"
-    )
+    await message.answer(f"⏳ Файл '{escape_md(file_name)}' принят.")
+
+@master_router.message(CreateAgentSG.waiting_docs, CommandStart())
+async def finish_setup(message: types.Message, state: FSMContext, session: AsyncSession):
+    await state.clear()
+    await cmd_start(message, session)
 
 # --- МОИ АГЕНТЫ (СПИСОК) ---
 
@@ -733,52 +634,10 @@ async def process_extra_document(message: types.Message, state: FSMContext, sess
     file_name = message.document.file_name
     file_id = message.document.file_id
 
-    # Временное сообщение
-    msg = await message.answer(f"⏳ Проверяю лимиты и анализирую файл `{file_name}`...")
+    msg = await message.answer(f"⏳ Начинаю загрузку и обработку файла `{file_name}`...")
 
     try:
-        # 1. Скачиваем файл для предварительного анализа чанков
-        os.makedirs("temp_uploads", exist_ok=True)
-        file_path = f"temp_uploads/{file_id}_{file_name}"
-        await bot.download(message.document, destination=file_path)
-
-        # 2. Импортируем инструменты лимитов из индексера
-        from services.indexer import extract_text, text_splitter, get_current_chunks_count, CHUNK_LIMITS, process_document
-        
-        # 3. Получаем тариф пользователя (через владельца агента)
-        from database.models import User, Agent
-        result = await session.execute(
-            select(User).join(Agent).where(Agent.id == agent_id)
-        )
-        user = result.scalar_one_or_none()
-        
-        current_plan = user.subscription_type if user else "Free"
-        limit = CHUNK_LIMITS.get(current_plan, 100)
-
-        # 4. Считаем чанки в новом файле
-        text = await extract_text(file_path)
-        chunks = text_splitter.split_text(text)
-        new_chunks_count = len(chunks)
-        
-        # Считаем текущее кол-во чанков в Qdrant
-        current_count = await get_current_chunks_count(agent_id)
-
-        # 5. ПРОВЕРКА: Проходит ли файл в лимит?
-        if current_count + new_chunks_count > limit:
-            if os.path.exists(file_path):
-                os.remove(file_path)
-            
-            await msg.edit_text(
-                f"🚫 *Лимит базы знаний превышен!*\n\n"
-                f"Ваш тариф: *{current_plan}* (макс. {limit} чанков).\n"
-                f"Уже использовано: {current_count}.\n"
-                f"Файл содержит: {new_chunks_count}.\n\n"
-                f"Удалите старые документы или повысьте тариф в меню.",
-                parse_mode="Markdown"
-            )
-            return
-
-        # 6. Если всё хорошо — фиксируем в Postgres и запускаем фон
+        # 1. Добавляем запись в БД Postgres
         new_doc = AgentDocument(
             agent_id=agent_id, 
             file_name=file_name, 
@@ -786,25 +645,37 @@ async def process_extra_document(message: types.Message, state: FSMContext, sess
             status="processing"
         )
         session.add(new_doc)
-        await session.commit()
+        await session.commit() # Фиксируем, чтобы получить ID
 
+        # 2. Скачиваем файл во временную папку
+        os.makedirs("temp_uploads", exist_ok=True)
+        file_path = f"temp_uploads/{file_id}_{file_name}"
+        await bot.download(message.document, destination=file_path)
+
+        # 3. ВАЖНО: Используем правильную функцию из вашего indexer.py
+        from services.indexer import process_document
+        
+        # Запускаем фоновую задачу (чтобы не вешать бота на время обработки)
         asyncio.create_task(process_document(file_path, agent_id, new_doc.id))
-        await msg.edit_text(f"✅ Файл `{file_name}` принят и обрабатывается ({new_chunks_count} чанков).")
+
+        await msg.edit_text(f"✅ Файл `{file_name}` успешно принят и обрабатывается!")
 
     except Exception as e:
         print(f"❌ Ошибка в process_extra_document: {e}")
         await msg.edit_text(f"❌ Ошибка при обработке файла: {e}")
-        if 'file_path' in locals() and os.path.exists(file_path):
-            os.remove(file_path)
 
-    # 7. Возврат в меню базы знаний (через небольшую паузу, чтобы успели прочитать)
-    await asyncio.sleep(2)
-    from handlers.master import show_knowledge_base
+    # Возврат в меню базы знаний
     fake_callback = types.CallbackQuery(
-        id="0", from_user=message.from_user, chat_instance="0",
-        message=message, data=f"edit_kb_{agent_id}"
+        id="0", 
+        from_user=message.from_user, 
+        chat_instance="0",
+        message=message, 
+        data=f"edit_kb_{agent_id}"
     )
+    # Импортируем функцию здесь, чтобы избежать кругового импорта
+    from handlers.master import show_knowledge_base
     await show_knowledge_base(fake_callback, session)
+
 @master_router.callback_query(F.data.startswith("edit_welcome_"))
 async def start_edit_welcome(callback: types.CallbackQuery, state: FSMContext):
     agent_id = int(callback.data.split("_")[2])
@@ -868,74 +739,3 @@ async def generate_welcome_callback(callback: types.CallbackQuery, state: FSMCon
         message=callback.message, data=f"agent_info_{agent_id}"
     )
     await show_agent_info(fake_callback, session)
-
-@master_router.callback_query(F.data == "tariffs_menu")
-async def show_tariffs(callback: types.CallbackQuery, session: AsyncSession):
-    """Отображение меню тарифов и текущего статуса пользователя."""
-    # Получаем данные пользователя из БД
-    result = await session.execute(
-        select(User).where(User.telegram_id == callback.from_user.id)
-    )
-    user = result.scalar_one_or_none()
-    
-    # Если пользователя вдруг нет, или у него нет тарифа, ставим Free
-    current_plan = user.subscription_type if user and user.subscription_type else "Free"
-
-    text = (
-        f"💎 *Управление подпиской*\n\n"
-        f"Ваш текущий тариф: *{current_plan}*\n\n"
-        f"🚀 *Доступные планы:*\n\n"
-        f"1️⃣ *Базовый (Free)*\n"
-        f"— 1 активный агент\n"
-        f"— Лимит базы знаний: 100 чанков\n"
-        f"— Цена: 0₽/мес\n\n"
-        f"2️⃣ *Продвинутый*\n"
-        f"— До 5 активных агентов\n"
-        f"— Лимит базы знаний: 500 чанков\n"
-        f"— Цена: 1 990₽/мес\n\n"
-        f"3️⃣ *Pro*\n"
-        f"— До 20 активных агентов\n"
-        f"— Лимит базы знаний: Безлимит\n"
-        f"— Цена: 9 990₽/мес\n"
-    )
-
-    await callback.message.edit_text(
-        text, 
-        reply_markup=get_tariffs_keyboard(), 
-        parse_mode="Markdown"
-    )
-
-
-@master_router.callback_query(F.data == "back_to_start")
-async def back_to_start(callback: types.CallbackQuery):
-    """Возврат в главное меню из тарифов."""
-    await callback.message.edit_text(
-        "👋 Привет! Я Мастер-бот для создания AI-агентов.\n\n"
-        "Здесь ты можешь создать своего бота с кастомными промптами и базой знаний.",
-        reply_markup=get_main_menu()
-    )
-
-
-@master_router.callback_query(F.data.startswith("set_plan_"))
-async def process_set_plan(callback: types.CallbackQuery, session: AsyncSession):
-    """Имитация оплаты: переключение тарифа в БД."""
-    plan_name = callback.data.split("_")[2] # Достаем название плана (Advanced или Pro)
-    
-    # Имитируем оплату: ставим тариф на 30 дней вперед
-    end_date = datetime.utcnow() + timedelta(days=30)
-    
-    # Обновляем запись пользователя в базе
-    await session.execute(
-        update(User)
-        .where(User.telegram_id == callback.from_user.id)
-        .values(
-            subscription_type=plan_name,
-            subscription_end_date=end_date
-        )
-    )
-    await session.commit()
-    
-    await callback.answer(f"✅ Тариф {plan_name} успешно активирован на 30 дней!", show_alert=True)
-    
-    # Сразу обновляем интерфейс, чтобы пользователь увидел изменения
-    await show_tariffs(callback, session)
